@@ -573,6 +573,65 @@
 
 测试没有问题。
 
+#### GPT 提供的更新 Nvidia 驱动流程
+
+1. 下载新驱动的官方安装程序，并进行 sha256sum 签名验证（检验安装包完整性）：
+
+    ```bash
+    mkdir -p ~/nvidia-driver-upgrade
+    cd ~/nvidia-driver-upgrade
+
+    wget -c https://download.nvidia.com/XFree86/Linux-x86_64/595.84/NVIDIA-Linux-x86_64-595.84.run
+
+    wget -c https://download.nvidia.com/XFree86/Linux-x86_64/595.84/NVIDIA-Linux-x86_64-595.84.run.sha256sum
+
+    sha256sum -c NVIDIA-Linux-x86_64-595.84.run.sha256sum
+    ```
+
+2. 下载老驱动的官方安装程序，有问题的时候可以回退：
+
+    ```bash
+    wget -c https://download.nvidia.com/XFree86/Linux-x86_64/535.161.07/NVIDIA-Linux-x86_64-535.161.07.run
+    sha256sum -c NVIDIA-Linux-x86_64-535.161.07.run.sha256sum
+    ```
+
+3. 用 `nvidia-smi` 确认没有运行中的 GPU 进程，以及 `sudo fuser -v /dev/nvidia*` 确认没有运行中的 nvidia 容器；
+4. 停止 NVIDIA 持久化服务：
+
+    ```bash
+    sudo systemctl stop nvidia-persistenced
+    ```
+
+5. 直接安装：
+
+    ```bash
+    conda deactivate
+
+    cd ~/nvidia-driver-upgrade
+
+    sudo sh NVIDIA-Linux-x86_64-595.84.run \
+        --dkms \
+        --kernel-module-type=proprietary
+    ```
+
+    安装过程中，`Install 32-bit compatibility libraries` 是问要不要额外安装 32-bit 的包，但我们是 64-bit，不需要去额外安装这个；
+
+    `Register kernel module with DKMS` 选 `Yes`；
+
+    `Rebuild initramfs` 选 `Yes`；
+
+    `Run nvidia-xconfig` 选 `No`；
+
+    安装后 `dkms status` 显示已安装即可。
+
+6. `sudo reboot` 重启之后确认 `nvidia-smi` 显示最新驱动和 cuda，`dkms status` 显示已安装，再进到有 pytorch 的环境中，执行
+   
+   ```bash
+    python -c "import torch; print(torch.__version__); print(torch.version.cuda); print(torch.cuda.is_available()); print(torch.cuda.device_count()); print(torch.rand(3,3,device='cuda'))"
+    ```
+
+    能正常输出即安装成功（不一定要显示最新 cuda 版本，因为以前的环境里可能是老 cuda，只要能正常计算就没问题）。
+
 #### 升级 CUDA
 
 [CUDA Toolkit Archive](https://developer.nvidia.com/cuda-toolkit-archive) 里面有各个版本的 cuda 下载链接，选择对应版本和系统后选择 `runfile` 进行下载和安装。安装的时候如果已经有 `nvidia driver` 了，则取消勾选 `nvidia driver`。
@@ -973,3 +1032,471 @@ services:
 [备份与恢复 | Gitea Documentation](https://docs.gitea.com/zh-cn/administration/backup-and-restore)
 
 也可以用 `rsync` 备份，加 `-avz` 参数来保证备份的完整性和效率，加 `--delete` 参数来删除备份中已经不存在的文件，加 `--backup` 参数来启用备份模式，加 `--backup-dir` 参数来指定删除文件的备份目录。
+
+### DeepSeek 模型部署
+
+目标：DeepSeek V4.1-Flash-1214，双机 8+8 部署。
+
+参考社区成功案例：[deepseek-v4.1-flash-dual-4090](https://github.com/zycer/deepseek-v4.1-flash-dual-4090)
+
+1. 准备两台服务器，一台将作为 master，一台将作为 worker。每台 8 张 4090 显卡，网卡不能是 USB 网卡（在测试长上下文的时候出现过把 USB 网卡干掉了的情况）；
+2. 根据案例配置，Nvidia 驱动版本为 595.84，首先根据 [GPT 提供的更新 Nvidia 驱动流程](#gpt-提供的更新-nvidia-驱动流程) 进行更新；
+3. 如果没有 docker，还需要根据 [Docker 安装](#docker-安装) 进行安装，包括 Nvidia Container Toolkit ；
+4. 根据 双机网络配置与测试，检查两台服务器之间的网络连通性，使用 iperf3 测试正向和反向的实际网络吞吐量。根据实际使用的通信端口配置防火墙。
+
+    1. 查看网卡信息：
+
+        ```bash
+        ip -br -4 addr
+        ip -br link
+        lspci | grep -Ei 'Ethernet|Network'
+        ```
+
+    2. 查看两台服务器之间的实际通信网卡，后续需要配置到启动脚本中：
+
+        ```bash
+        ip route get peerIP
+        ```
+
+        其中 `peerIP` 是另一台服务器的 IP，输出里的 `dev` 后面就是实际通信网卡名称。
+
+    3. master 启动 iperf3 端口，防火墙允许 worker 访问该端口：
+
+        ```bash
+        sudo ufw allow from workerIP to any port 5201 proto tcp
+        iperf3 -s -B masterIP
+        ```
+
+    4. worker 测试连接：
+
+        ```bash
+        iperf3 -c 172.18.42.12 -P 1 -t 10 # 单连接测试
+        iperf3 -c 172.18.42.12 -P 4 -t 30 # 4 个并行连接测试
+        iperf3 -c 172.18.42.12 -P 4 -t 30 -R # 反向带宽测试
+        ```
+
+        测试完成后可以把防火墙规则移除。
+
+    5. 配置双机通信防火墙：
+
+        master 执行
+
+        ```bash
+        sudo ufw allow from workerIP to masterIP proto tcp comment 'DeepSeek cluster peer'
+        ```
+
+        worker 执行
+
+        ```bash
+        sudo ufw allow from masterIP to workerIP proto tcp comment 'DeepSeek cluster peer'
+        ```
+
+5. 根据 vLLM Docker 镜像下载，下载社区案例使用的适配 RTX 4090（SM89）的 vLLM 镜像。两台服务器使用相同的镜像版本。不建议直接使用最新版的官方通用 vLLM 镜像替代，因为社区案例中的补丁与特定镜像版本有关。
+
+    1. 创建部署目录：
+
+        ```bash
+        sudo mkdir -p /data2/deepseek
+        sudo chown "$USER":"$(id -gn)" /data2/deepseek
+        mkdir -p /data2/deepseek/{models,hf-cache,ms-cache,runtime-cache,logs}
+        cd /data2/deepseek
+        ```
+
+    2. 下载 vLLM 镜像：
+
+        ```bash
+        export IMAGE=ghcr.io/yhfgyyf/vllm-deepseek-v4-sm89:0.28.1rc1-vision11-sm89-sm120-cu130
+        docker pull "$IMAGE"
+        ```
+
+        （可选）可以多机同时下，看哪个能正常下完，如果有下载失败的，把下载成功的导出传过去即可：
+
+        1. 下载成功的服务器上导出镜像：
+
+            ```bash
+            export IMAGE=ghcr.io/yhfgyyf/vllm-deepseek-v4-sm89:0.28.1rc1-vision11-sm89-sm120-cu130
+            docker save -o /data2/deepseek/vllm-vision11.tar "$IMAGE"
+            ```
+
+        2. 依旧在成功的服务器上执行命令传输给失败的服务器：
+
+            ```bash
+            rsync -av --partial --info=progress2 /data2/deepseek/vllm-vision11.tar userName@targetIP:/data2/deepseek/
+            ```
+
+            其中 `userName` 是目标服务器用户名，`targetIP` 是目标服务器 IP 地址。
+
+        3. 在失败的服务器上导入镜像：
+
+            ```bash
+            docker load -i /data2/deepseek/vllm-vision11.tar
+            ```
+
+    3. 验证容器内 GPU 是否正常工作：
+
+        ```bash
+        export IMAGE=ghcr.io/yhfgyyf/vllm-deepseek-v4-sm89:0.28.1rc1-vision11-sm89-sm120-cu130
+        docker run --rm --gpus all --entrypoint nvidia-smi "$IMAGE"
+        ```
+
+        ```bash
+        docker run --rm -i --gpus all \
+            --entrypoint /opt/venv/bin/python \
+            "$IMAGE" - <<'PY'
+        import torch
+        import vllm
+
+        print("vLLM:", vllm.__version__)
+        print("PyTorch:", torch.__version__)
+        print("CUDA:", torch.version.cuda)
+        print("GPU count:", torch.cuda.device_count())
+
+        assert torch.cuda.is_available()
+        assert torch.cuda.device_count() == 8
+
+        for i in range(8):
+            x = torch.randn(1024, 1024, device=f"cuda:{i}")
+            y = x @ x
+            torch.cuda.synchronize(i)
+            print(f"GPU {i}: OK")
+        PY
+        ```
+
+6. 在两台服务器上获取社区案例的源代码：
+
+    ```bash
+    cd /data2/deepseek
+    git clone https://github.com/zycer/deepseek-v4.1-flash-dual-4090.git
+    cd deepseek-v4.1-flash-dual-4090
+    git rev-parse HEAD # 记录 Git commit ID，确保两台服务器使用相同的代码版本。
+    ```
+
+7. 根据 vLLM 双机适配补丁，使用社区作者提供的 apply-patches.sh 生成补丁覆盖目录 patched/。补丁用于解决 DeepSeek V4.1 在 RTX 4090、TP8×PP2 及 Engram CPU Offload 环境下的兼容性问题。
+
+    > [!NOTE|label:注意]
+    > 补丁不会直接修改原始 Docker 镜像，而是在启动容器时通过文件挂载覆盖对应的 vLLM 源代码。
+
+    1. `bash -n scripts/apply-patches.sh` 检查脚本语法，`cat scripts/apply-patches.sh`，让 AI 检查脚本有没有恶意代码。
+    2. 应用补丁：
+
+        ```bash
+        export PATCH_DIR=/data2/deepseek/deepseek-v4.1-flash-dual-4090/patched
+        bash scripts/apply-patches.sh
+        ```
+    
+8. 根据 Conda 与 ModelScope 安装，准备模型下载环境。如果已有可用的 Python 环境，也可以直接安装 ModelScope，无须重复安装 Conda。
+
+    1. 配置下载模型的环境：
+
+        ```bash
+        conda create -n model-download python=3.11 pip -y
+        conda activate model-download
+        pip install -U modelscope huggingface_hub -i https://pypi.tuna.tsinghua.edu.cn/simple
+        ```
+
+    2. 配置模型下载缓存：
+
+        ```bash
+        mkdir -p /data2/deepseek/{models,ms-cache,hf-cache}
+        conda env config vars set MODELSCOPE_CACHE=/data2/deepseek/ms-cache HF_HOME=/data2/deepseek/hf-cache
+        conda deactivate
+        conda activate model-download
+        ```
+
+    3. 下载模型：
+
+        ```bash
+        conda activate model-download
+        modelscope download \
+            --model deepseek-ai/DeepSeek-V4.1-Flash-1214 \
+            --local_dir /data2/deepseek/models/DeepSeek-V4.1-Flash-1214
+        ```
+
+    4. （可选）如果不打算所有服务器都下载，可以采取一台服务器下载，传输给另一台：
+
+        ```bash
+        rsync -av --partial --info=progress2 \
+            /data2/deepseek/models/DeepSeek-V4.1-Flash-1214/ \
+            userName@peerIP:/data2/deepseek/models/DeepSeek-V4.1-Flash-1214/
+        ```
+
+        但是似乎理论最快速度也不如直接下载。
+
+    5. 检查下载文件是否完整：
+
+        ```bash
+        cd /data2/deepseek/models/DeepSeek-V4.1-Flash-1214
+        du -sh .
+        ls -lah
+
+        # 查看权重分片数量
+        find . -maxdepth 1 -name '*.safetensors' | wc -l 
+
+        # 检查关键配置文件
+        ls -lh config.json
+        ls -lh model.safetensors.index.json
+        ls -lh *tokenizer*
+
+        # 检查模型配置
+        python3 -m json.tool config.json
+
+        # 通过权重索引检查是否缺少任何权重分片
+        python3 - <<'PY'
+        import json
+        from pathlib import Path
+
+        root = Path(".")
+        index = json.loads(
+            (root / "model.safetensors.index.json").read_text()
+        )
+
+        files = sorted(set(index["weight_map"].values()))
+
+        missing = [
+            name for name in files
+            if not (root / name).is_file()
+            or (root / name).stat().st_size == 0
+        ]
+
+        print("Expected shards:", len(files))
+        print("Missing or empty shards:", missing)
+
+        if missing:
+            raise SystemExit("Model files incomplete")
+
+        print("All indexed weight files exist.")
+        PY
+        ```
+
+9.  根据 DeepSeek 1214 修改启动脚本，在社区作者的 1017 启动方案基础上进行本地化适配：
+    1. 把原启动脚本发给 AI 检查一下：
+    
+        ```bash
+        cd /data2/deepseek/deepseek-v4.1-flash-dual-4090
+        cat scripts/launch.sh
+        ```
+
+    2. 写本地化适配的启动脚本：
+
+        ```bash
+        cp scripts/launch.sh scripts/launch-local.sh
+
+        python3 - <<'PY'
+        from pathlib import Path
+
+        p = Path("scripts/launch-local.sh")
+        s = p.read_text()
+
+        anchor = '    --port "${PORT}"\n'
+
+        if s.count(anchor) != 1:
+            raise SystemExit("Unexpected launch.sh structure")
+
+        if "--host " in s or "--tokenizer-mode " in s:
+            raise SystemExit("Options already exist; inspect manually")
+
+        s = s.replace(
+            anchor,
+            '    --host 127.0.0.1\n'
+            '    --tokenizer-mode deepseek_v41\n'
+            + anchor
+        )
+
+        p.write_text(s)
+
+        print("OK")
+        PY
+        ```
+
+        API 仅在 Master 本机监听，避免未经鉴权直接暴露在内网；使用 DeepSeek V4.1 专用 Tokenizer 模式。
+
+    3. 检查修改了哪些，以及检查脚本语法：
+
+        ```bash
+        diff -u scripts/launch.sh scripts/launch-local.sh
+        bash -n scripts/launch-local.sh
+        ```
+
+    4. 检查 Engram CPU Offload 配置：
+
+        ```bash
+        grep -n -A 5 -B 5 'engram-config' scripts/launch-local.sh # 启动参数中应保留类似 --engram-config '{"cpu_offload": true}'
+        grep -nE 'memlock|IPC_LOCK|--ipc|--network|NCCL_IB_DISABLE' scripts/launch-local.sh # 检查脚本是否保留了锁页内存权限、共享内存及网络相关配置
+        ```
+
+    5. 配置环境变量：
+
+        master 上（注意其中 masterIP 和 workerIP 需要根据实际 IP 修改，masterIF 是 master 网卡的具体名字）：
+
+        ```bash
+        cat > /data2/deepseek/node.env <<'EOF'
+        # ==================================================
+        # DeepSeek V4.1-Flash-1214
+        # Master / Node Rank 0
+        # ==================================================
+
+        # Cluster network
+        export MASTER_ADDR=masterIP
+        export LOCAL_IP=masterIP
+        export PEER_IP=workerIP
+        export NODE_RANK=0
+        export IFACE=MasterIF
+        export MASTER_PORT=29501
+
+        # Docker image
+        export IMAGE=ghcr.io/yhfgyyf/vllm-deepseek-v4-sm89:0.28.1rc1-vision11-sm89-sm120-cu130
+
+        # Model and runtime paths
+        export MODEL_PATH=/data2/deepseek/models/DeepSeek-V4.1-Flash-1214
+        export PATCH_DIR=/data2/deepseek/deepseek-v4.1-flash-dual-4090/patched
+        export CACHE_DIR=/data2/deepseek/runtime-cache
+
+        # Service configuration
+        export NAME=dsv41-1214
+        export SNAME=deepseek-v4.1-flash-1214
+        export PORT=9000
+
+        # Distributed configuration
+        export TP=8
+        export PP=2
+
+        # Inference configuration
+        export MODE=longctx
+        export MAXLEN=32768
+        export MAXSEQS=1
+        export MAXBATCH=1024
+        export GMEM=0.97
+
+        # KV Cache configuration
+        export KVDTYPE=fp8_ds_mla
+        export KVB=560M
+
+        # Speculative decoding
+        export NGRAM=0
+        EOF
+        ```
+
+        worker 上（注意其中 masterIP 和 workerIP 需要根据实际 IP 修改，workerIF 是 worker 网卡的具体名字）：
+
+        ```bash
+        cat > /data2/deepseek/node.env <<'EOF'
+        # ==================================================
+        # DeepSeek V4.1-Flash-1214
+        # Worker / Node Rank 1
+        # ==================================================
+
+        # Cluster network
+        export MASTER_ADDR=masterIP
+        export LOCAL_IP=workerIP
+        export PEER_IP=masterIP
+        export NODE_RANK=1
+        export IFACE=workerIF
+        export MASTER_PORT=29501
+
+        # Docker image
+        export IMAGE=ghcr.io/yhfgyyf/vllm-deepseek-v4-sm89:0.28.1rc1-vision11-sm89-sm120-cu130
+
+        # Model and runtime paths
+        export MODEL_PATH=/data2/deepseek/models/DeepSeek-V4.1-Flash-1214
+        export PATCH_DIR=/data2/deepseek/deepseek-v4.1-flash-dual-4090/patched
+        export CACHE_DIR=/data2/deepseek/runtime-cache
+
+        # Service configuration
+        export NAME=dsv41-1214
+        export SNAME=deepseek-v4.1-flash-1214
+        export PORT=9000
+
+        # Distributed configuration
+        export TP=8
+        export PP=2
+
+        # Inference configuration
+        export MODE=longctx
+        export MAXLEN=32768
+        export MAXSEQS=1
+        export MAXBATCH=1024
+        export GMEM=0.97
+
+        # KV Cache configuration
+        export KVDTYPE=fp8_ds_mla
+        export KVB=560M
+
+        # Speculative decoding
+        export NGRAM=0
+        EOF
+        ```
+
+    6. 加载配置：
+
+        ```bash
+        source /data2/deepseek/node.env
+        ```
+
+10. 双机启动，启动前检查硬件资源，先启动 Master 容器，再立即启动 Worker 容器。不要等待 Master 完成初始化之后才启动 Worker，因为两台服务器需要共同完成分布式进程初始化。
+
+    1. 检查硬件资源：
+
+        ```bash
+        nvidia-smi
+        free -h
+        df -h /dev/shm
+        docker ps -a
+
+        # 检查端口是否被占用
+        sudo ss -lntp | grep -E ':(9000|29501)\b'
+        ```
+    
+    2. 启动：
+
+        master 上：
+
+        ```bash
+        source /data2/deepseek/node.env
+        cd /data2/deepseek/deepseek-v4.1-flash-dual-4090
+        bash scripts/launch-local.sh 0
+        ```
+
+        worker 上：
+
+        ```bash
+        source /data2/deepseek/node.env
+        cd /data2/deepseek/deepseek-v4.1-flash-dual-4090
+        bash scripts/launch-local.sh 1
+        ```
+
+    3. 查看启动日志并保存：
+
+    ```bash
+    docker logs -f --tail 100 dsv41-1214
+    docker logs --timestamps dsv41-1214 > "/data2/deepseek/logs/startup-$(date +%Y%m%d-%H%M%S).log" 2>&1
+    ```
+
+    > [!NOTE|label:注意]
+    > 首次启动可能需要加载模型权重、初始化 Engram、建立 NCCL 通信、分配 KV Cache 以及进行 CUDA Kernel Warmup，因此耗时较长。
+    > 
+    > 如果遇到 Engram 内存分配失败导致启动失败，例如出现 `RuntimeError: cudaHostAlloc(12288223488) failed with rc=1`，可以多试几次。部署了 2 次，发现都是首次会失败，第二次就会成功。
+
+    4. 测试模型推理：
+    
+        master 上：
+
+        ```bash
+        curl -fsS --max-time 300 \
+            http://127.0.0.1:9000/v1/chat/completions \
+            -H 'Content-Type: application/json' \
+            -d '{
+                "model": "deepseek-v4.1-flash-1214",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "你好，请简单介绍一下你自己。"
+                    }
+                ],
+                "max_tokens": 512,
+                "temperature": 0.6,
+                "stream": false
+            }' \
+            | python3 -m json.tool --no-ensure-ascii
+        ```
+
+        如果能够正常返回结果，则说明启动成功。
