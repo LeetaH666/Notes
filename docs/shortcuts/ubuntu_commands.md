@@ -290,6 +290,27 @@
 
 - `shutdown -h now`：立刻关机（`now` 其实等价于 `+0`，即延迟 0 分钟，同理 `+1` 代表延迟 1 分钟）
 - `reboot`：重启
+- `chvt 3`：切换到第 3 个虚拟终端（tty3），`chvt 1` 切换到 tty1（即图形界面），适用于图形界面崩溃时进入命令行界面
+
+#### 系统日志排查
+
+- `sudo journalctl --list-boots`：查看历史启动记录
+- `sudo journalctl -k -b -1 --no-pager | tail -200`：查看上一次启动的日志，只显示最后 200 行（`-k` 代表内核日志，`-b -1` 代表上一次启动，`--no-pager` 代表不使用分页器）
+- `sudo journalctl -k -b -1 --no-pager | grep -Ei 'oom|out of memory|hung task|blocked for|I/O error|nvme|timeout|watchdog|lockup|mce|edac'`：筛查 OOM、磁盘及硬件故障
+
+### BMC 远控
+
+- `ipmitool -I lanplus -H BMC_IP -U BMC_USER -a <command>`：通过 IPMI 协议连接 BMC 并执行命令，其中 `BMC_IP` 是 BMC 业务 IP，`BMC_USER` 是 BMC 用户名，`<command>` 是要执行的命令，包括：
+    - `chassis power status`：查看电源状态
+    - `sel elist`：查看硬件事件日志
+    - `sensor list`：查看传感器信息
+    - `mc reset cold`：冷重启 BMC
+    - `chassis power on/soft`：开机/关机
+    - `chassis power off`：强制关机
+    - `chassis power cycle`：断电再上电
+    
+    > [!NOTE|label:注意]
+    > `soft` 才是正常关机，`off/cycle` 都带有强制性，会有数据丢失风险。
 
 ### 安装
 
@@ -798,6 +819,154 @@ nvidia-smi
 
 4. `sudo nvidia-ctk runtime configure --runtime=docker && sudo systemctl restart docker`：配置 Docker 以使用 NVIDIA Container Toolkit 并重启 Docker 服务。
 
+### 虚拟机安装
+
+1. 创建相关目录：
+
+    ```bash
+    sudo mkdir -p /data1/virtual-machines/images
+    sudo mkdir -p /data1/virtual-machines/iso
+    sudo mkdir -p /data1/virtual-machines/templates
+    ```
+
+2. 记录当前 Docker 和防火墙状态：
+
+    ```bash
+    mkdir -p ~/vm-precheck
+    sudo docker ps > ~/vm-precheck/docker-ps.txt
+    sudo docker network ls > ~/vm-precheck/docker-networks.txt
+    sudo iptables-save > ~/vm-precheck/iptables.txt
+    sudo ufw status verbose > ~/vm-precheck/ufw.txt
+    ip route > ~/vm-precheck/routes.txt
+    ```
+
+3. 更新软件包索引并模拟安装（看看会不会移除某些重要软件，可以让 AI 检查）：
+
+    ```bash
+    sudo apt update
+    sudo apt-get -s install qemu-kvm libvirt-daemon-system libvirt-clients virtinst cpu-checker
+    ```
+
+    没有问题的话把 `-s` 去掉即可正式安装。
+
+4. 启动 libvert，检查状态并验证安装：
+   
+    ```bash
+    sudo systemctl enable --now libvirtd
+
+    sudo systemctl status libvirtd --no-pager
+    sudo kvm-ok
+    qemu-system-x86_64 --version
+    virsh --version
+    virt-install --version
+    sudo virt-host-validate qemu
+    sudo virsh net-list --all # 看默认网络是否启动
+    ```
+
+5. 安装 cloud-init 镜像生成工具：`sudo apt install cloud-image-utils`
+6. 拉取 Linux 官方镜像（以 Ubuntu 24.04 为例）：
+
+    ```bash
+    cd /data1/virtual-machines/iso
+    sudo wget https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img
+    sudo wget https://cloud-images.ubuntu.com/noble/current/SHA256SUMS
+    grep 'noble-server-cloudimg-amd64.img$' SHA256SUMS | sha256sum -c -
+    ```
+
+7. 创建虚拟机磁盘：
+
+    ```bash
+    sudo qemu-img convert \
+        -p \
+        -O qcow2 \
+        /data1/virtual-machines/iso/noble-server-cloudimg-amd64.img \
+        /data1/virtual-machines/images/dsh-vm.qcow2
+    sudo qemu-img resize /data1/virtual-machines/images/dsh-vm.qcow2 160G
+    ```
+
+    其中 `dsh-vm` 是要创建的镜像名，可以更改。
+
+8. 创建虚拟机管理员 SSH 密钥：
+
+    ```bash
+    mkdir -p ~/.ssh
+    chmod 700 ~/.ssh
+    ssh-keygen -t ed25519 -f ~/.ssh/dsh-vm-admin -C "dsh-vm-admin"
+    ```
+
+9. 配置虚拟机：
+
+    ```bash
+    mkdir -p ~/dsh-vm-init
+    cd ~/dsh-vm-init
+
+    PUBKEY=$(cat ~/.ssh/dsh-vm-admin.pub)
+    cat > user-data <<EOF
+    #cloud-config
+    hostname: dsh-vm
+    manage_etc_hosts: true
+
+    users:
+        - name: vmadmin
+            groups: [adm, sudo]
+            shell: /bin/bash
+            sudo: "ALL=(ALL) NOPASSWD:ALL"
+            lock_passwd: true
+            ssh_authorized_keys:
+                - ${PUBKEY}
+
+    disable_root: true
+    ssh_pwauth: false
+
+    growpart:
+        mode: auto
+        devices: ['/']
+
+    resize_rootfs: true
+    EOF
+
+    cat > meta-data <<'EOF'
+    instance-id: dsh-vm-001
+    local-hostname: dsh-vm
+    EOF
+
+    sudo cloud-localds /data1/virtual-machines/images/dsh-vm-seed.img user-data meta-data
+    ```
+
+10. 启动虚拟机：
+
+    ```bash
+    sudo virt-install \
+        --name dsh-vm \
+        --memory 32768 \
+        --vcpus 16 \
+        --cpu host-model \
+        --virt-type kvm \
+        --os-variant generic \
+        --import \
+        --disk path=/data1/virtual-machines/images/dsh-vm.qcow2,format=qcow2,bus=virtio \
+        --disk path=/data1/virtual-machines/images/dsh-vm-seed.img,format=raw,device=cdrom \
+        --network network=default,model=virtio \
+        --graphics none \
+        --console pty,target_type=serial \
+        --noautoconsole
+
+    sudo virsh list --all
+    sudo virsh domifaddr dsh-vm
+    ```
+
+    最后一条命令会显示虚拟机的 IP 地址，通过这个 IP 地址，我们可以在宿主机上通过以下命令登录虚拟机：
+
+    ```bash
+    ssh -i ~/.ssh/dsh-vm-admin vmadmin@VM_IP
+    ```
+
+    其中 `VM_IP` 是虚拟机的 IP 地址。
+
+    > [!TIP|label:提示]
+    > 关闭虚拟机的命令为 `sudo virsh shutdown dsh-vm`。
+
+
 ### Clash 安装与配置
 
 #### 在某个用户下安装 Clash 
@@ -1070,9 +1239,9 @@ services:
     4. worker 测试连接：
 
         ```bash
-        iperf3 -c 172.18.42.12 -P 1 -t 10 # 单连接测试
-        iperf3 -c 172.18.42.12 -P 4 -t 30 # 4 个并行连接测试
-        iperf3 -c 172.18.42.12 -P 4 -t 30 -R # 反向带宽测试
+        iperf3 -c masterIP -P 1 -t 10 # 单连接测试
+        iperf3 -c masterIP -P 4 -t 30 # 4 个并行连接测试
+        iperf3 -c masterIP -P 4 -t 30 -R # 反向带宽测试
         ```
 
         测试完成后可以把防火墙规则移除。
@@ -1500,3 +1669,557 @@ services:
         ```
 
         如果能够正常返回结果，则说明启动成功。
+
+11. （可选）Nginx 反向代理与 DeepSeek Harness 通信：
+
+    ```bash
+    sudo ss -lntp | grep -E ':(80|9001)\b' # 确认端口没有被占用
+    sudo apt-get update
+    sudo apt-get install -y nginx
+    nginx -v # 确认安装成功
+
+    sudo rm -f /etc/nginx/sites-enabled/default # 不需要默认网站，删掉以取消其启用状态
+
+    DSH_IP=DSH_IP # 换成之后部署 DeepSeek Harness 的 IP
+    sudo tee /etc/nginx/conf.d/deepseek-api.conf > /dev/null <<EOF
+    server {
+        listen masterIP:9001;
+        server_name _;
+
+        # Only allow DSH server
+        allow ${DSH_IP};
+        deny all;
+
+        # Support large context requests
+        client_max_body_size 64m;
+
+        # OpenAI-compatible API
+        location /v1/ {
+            proxy_pass http://127.0.0.1:9000;
+
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+
+            # Streaming responses
+            proxy_buffering off;
+            proxy_request_buffering off;
+            proxy_cache off;
+
+            # Timeouts
+            proxy_connect_timeout 10s;
+            proxy_send_timeout 1800s;
+            proxy_read_timeout 1800s;
+            send_timeout 1800s;
+        }
+
+        # Reject other endpoints
+        location / {
+            return 404;
+        }
+    }
+    EOF # masterIP 替换成真实 IP
+    sudo nginx -t # 检查配置并测试
+
+    # 正式启动
+    sudo systemctl enable nginx
+    sudo systemctl restart nginx
+
+    # 检查状态和端口
+    sudo systemctl status nginx --no-pager
+    sudo ss -lntp | grep -E ':(9000|9001)\b'
+
+    # 配置防火墙
+    sudo ufw allow from "$DSH_IP" to masterIP port 9001 proto tcp
+    ```
+
+    > [!TIP|label:提示]
+    > 如果 DSH 部署在多台服务器上，那么 nginx 的 allow 部分需要增加，单独起一行就行。另外 ufw 防火墙也要配一下。nginx 配置修改后，运行 `sudo nginx -t && sudo systemctl reload nginx` 重新加载配置。
+
+### DeepSeek Harness 部署
+
+1. 安装 Bubblewrap 沙箱（保障文件操作的安全性）、Node.js（用于运行服务）和 DeepSeek Harness：
+    ```bash
+    sudo apt install bubblewrap
+
+    # 测试 Bubblewrap 沙箱可用
+    bwrap \
+        --unshare-user \
+        --unshare-pid \
+        --ro-bind / / \
+        --dev /dev \
+        --proc /proc \
+        --tmpfs /tmp \
+        --die-with-parent \
+        -- /bin/sh -c 'echo "sandbox ok"'
+
+    mkdir -p ~/dsh-install
+    cd ~/dsh-install
+    NODE_VERSION=v24.24.0
+    NODE_FILE=node-${NODE_VERSION}-linux-x64.tar.xz
+    wget "https://nodejs.org/dist/${NODE_VERSION}/${NODE_FILE}"
+    wget "https://nodejs.org/dist/${NODE_VERSION}/SHASUMS256.txt"
+    grep " ${NODE_FILE}$" SHASUMS256.txt | sha256sum -c -
+    STAGE=$(mktemp -d "$HOME/dsh-native-build.XXXXXX")
+    tar -xJf "$NODE_FILE" --strip-components=1 -C "$STAGE"
+    export PATH="$STAGE/bin:$PATH"
+    node --version
+    npm --version
+
+    npm install -g --prefix "$STAGE" @deepseek-ai/dsh@0.3.0-rc.3
+    dsh --version
+    ```
+
+2. 将软件保存至公共目录：
+
+    ```bash
+    sudo mkdir /opt/dsh
+    sudo cp -a "$STAGE/." /opt/dsh/
+    sudo chown -R root:root /opt/dsh
+    sudo chmod -R go-w /opt/dsh
+    sudo chmod 755 /opt/dsh
+
+    export PATH="/opt/dsh/bin:$PATH"
+    node --version
+    npm --version
+    dsh --version
+    ```
+
+3. 安装辅助工具：
+
+    ```bash
+    sudo apt install poppler-utils file unzip jq
+    ```
+
+4. 创建网络命名空间服务（网络隔离）：
+
+    ```bash
+    sudo tee /etc/systemd/system/dsh-netns@.service > /dev/null <<'EOF'
+    [Unit]
+    Description=Network namespace for DSH user %i
+
+    [Service]
+    Type=oneshot
+    RemainAfterExit=yes
+
+    ExecStart=/sbin/ip netns add dsh-%i
+    ExecStart=/sbin/ip -n dsh-%i link set lo up
+    ExecStop=/sbin/ip netns del dsh-%i
+
+    [Install]
+    WantedBy=multi-user.target
+    EOF
+    ```
+
+5. 在 master 上设置防火墙规则和 Nginx 规则，允许 DSH 部署的服务器访问 master 的模型端口（以 9001 为例）：
+
+    ```bash
+    sudo ufw allow from DSH_IP to masterIP port 9001 proto tcp
+
+    sudo vim /etc/nginx/conf.d/deepseek-api.conf
+    # 新增一行 allow DSH_IP;
+
+    # 检查以及重启服务使其生效
+    sudo nginx -t && sudo systemctl reload nginx
+    ```
+
+    其中 `DSH_IP` 是 DSH 服务器的 IP 地址，`masterIP` 是 master 服务器的 IP 地址。
+
+6. 创建模型 API 转发服务：
+
+    ```bash
+    # 监听 socket
+    sudo tee /etc/systemd/system/dsh-model@.socket > /dev/null <<'EOF'
+    [Unit]
+    Description=DSH model API socket for %i
+
+    DefaultDependencies=no
+    BindsTo=dsh-netns@%i.service
+    After=dsh-netns@%i.service
+    Conflicts=shutdown.target
+    Before=shutdown.target
+
+    [Socket]
+    ListenStream=127.0.0.1:9001
+    NetworkNamespacePath=/run/netns/dsh-%i
+    Accept=no
+    EOF
+
+    # 固定转发
+    sudo tee /etc/systemd/system/dsh-model@.service > /dev/null <<'EOF'
+    [Unit]
+    Description=DSH model API proxy for %i
+    Requires=dsh-model@%i.socket
+    After=dsh-model@%i.socket
+
+    [Service]
+    Type=notify
+    User=nobody
+    ExecStart=/lib/systemd/systemd-socket-proxyd masterIP:9001
+    NoNewPrivileges=true
+    EOF
+
+    ```
+
+    其中 `masterIP` 要填入实际 IP，`dsh-userName` 要把 `userName` 改成实际用户名。
+
+7. 以目标用户的身份创建 DSH 实例和配置目录：
+
+    ```bash
+    DSH_USER=userName
+    DSH_PORT=13080 # 如果有多个用户，端口号需要重新分配
+    DSH_USER_HOME=$(getent passwd "$DSH_USER" | cut -d: -f6)
+
+    # 检查目标用户权限
+    sudo -u "$DSH_USER" -H id
+    sudo -u "$DSH_USER" -H test -w /var/run/docker.sock && echo "WARNING: Docker socket writable"
+    # 如果 WARNING 出现，需要手动修复权限问题
+
+    # 创建目录
+    sudo -u "$DSH_USER" -H mkdir -p "$DSH_USER_HOME/.dsh-native" "$DSH_USER_HOME/dsh-pilot"
+    sudo -u "$DSH_USER" -H chmod 700 "$DSH_USER_HOME/.dsh-native" "$DSH_USER_HOME/dsh-pilot"
+    ```
+
+8. 创建 DSH 公共服务模板：
+
+    ```bash
+    sudo mkdir -p /etc/dsh
+    sudo tee "/etc/dsh/${DSH_USER}.env" > /dev/null <<EOF
+    DSH_HOME=${DSH_USER_HOME}/.dsh-native
+    DSH_PUBLIC_URL=http://127.0.0.1:${DSH_PORT}
+    DSH_TRUSTED_HOST=127.0.0.1:${DSH_PORT}
+    DSH_TELEMETRY_DISABLED=1
+    DSH_TELEMETRY_MODE=DISABLED
+    EOF
+    sudo chmod 600 "/etc/dsh/${DSH_USER}.env"
+
+    sudo tee /etc/systemd/system/dsh@.service > /dev/null <<'EOF'
+    [Unit]
+    Description=DeepSeek Harness for %i
+    BindsTo=dsh-netns@%i.service
+    Requires=dsh-model@%i.socket
+    After=dsh-netns@%i.service dsh-model@%i.socket
+
+    [Service]
+    Type=simple
+    User=%i
+    WorkingDirectory=/home/%i/dsh-pilot
+
+    NetworkNamespacePath=/run/netns/dsh-%i
+
+    EnvironmentFile=/etc/dsh/%i.env
+    Environment="PATH=/opt/dsh/bin:/usr/local/bin:/usr/bin:/bin"
+
+    ExecStart=/opt/dsh/bin/dsh --profile web --host 127.0.0.1 --port 3080 --public-url ${DSH_PUBLIC_URL} --trusted-host ${DSH_TRUSTED_HOST} --no-open
+
+    Restart=on-failure
+    RestartSec=5
+    TimeoutStopSec=30
+
+    NoNewPrivileges=true
+    UMask=0077
+
+    [Install]
+    WantedBy=multi-user.target
+    EOF
+    ```
+
+9.  创建 Web UI 转发：
+
+    ```bash
+    sudo tee /etc/systemd/system/dsh-ui@.service \
+    > /dev/null <<'EOF'
+    [Unit]
+    Description=DSH Web UI proxy for %i
+    Requires=dsh@%i.service dsh-ui@%i.socket
+    After=dsh@%i.service dsh-ui@%i.socket
+    BindsTo=dsh-netns@%i.service
+
+    [Service]
+    Type=notify
+    User=nobody
+    NetworkNamespacePath=/run/netns/dsh-%i
+    ExecStart=/lib/systemd/systemd-socket-proxyd 127.0.0.1:3080
+    NoNewPrivileges=true
+    EOF
+
+    sudo tee "/etc/systemd/system/dsh-ui@${DSH_USER}.socket" > /dev/null <<EOF
+    [Unit]
+    Description=DSH Web UI listener for ${DSH_USER}
+
+    [Socket]
+    ListenStream=127.0.0.1:${DSH_PORT}
+    Accept=no
+
+    [Install]
+    WantedBy=sockets.target
+    EOF
+    ```
+
+    这里端口 3080 是每个用户自己网络命名空间中的端口，不会冲突。但如果 `userName` 有多个，则端口 13080 需要考虑分配问题，要有其他端口。
+
+10. 启动服务：
+
+    ```bash
+    # 加载配置并启动网络服务
+    sudo systemctl daemon-reload
+    sudo systemctl start "dsh-netns@${DSH_USER}"
+    sudo systemctl start "dsh-model@${DSH_USER}.socket"
+
+    sudo ip netns exec "dsh-${DSH_USER}" curl --noproxy '*' --max-time 15 http://127.0.0.1:9001/v1/models
+
+    # 检查网络隔离
+    sudo ip netns exec "dsh-${DSH_USER}" ip route get 1.1.1.1
+    # 应当显示 unreachable
+
+    # 正式启动
+    sudo systemctl start "dsh@${DSH_USER}"
+    sudo systemctl start "dsh-ui@${DSH_USER}.socket"
+    sudo systemctl status "dsh@${DSH_USER}" --no-pager
+    sudo systemctl status "dsh-ui@${DSH_USER}.socket" --no-pager
+
+    # 开机自启
+    sudo systemctl enable "dsh@${DSH_USER}"
+    sudo systemctl enable "dsh-ui@${DSH_USER}.socket"
+    ```
+
+12. 获取登录令牌：
+
+    ```bash
+    sudo journalctl -u "dsh@${DSH_USER}" -b --no-pager | grep 'token=' | tail -1
+    ```
+
+    在配置好本地端口转发之后，可以直接复制链接在本地浏览器打开。
+
+#### 日常运维
+
+- 查看所有 DSH 实例：`systemctl list-units 'dsh@*.service'`
+- 查看指定实例状态：`sudo systemctl status dsh@userName`
+- 重启指定实例：`sudo systemctl restart dsh@userName`
+- 实时查看日志：`sudo journalctl -fu dsh@userName`
+- 检查网络命名空间：`sudo ip netns list`
+- 停止某用户的 DSH 服务：
+
+    ```bash
+    sudo systemctl stop dsh-ui@userName.socket
+    sudo systemctl stop dsh-ui@userName.service
+    sudo systemctl stop dsh@userName.service
+    sudo systemctl stop dsh-model@userName.service
+    sudo systemctl stop dsh-model@userName.socket
+    sudo systemctl stop dsh-netns@userName.service
+    ```
+
+#### Docker 版
+
+1. 创建目录：
+
+    ```bash
+    sudo mkdir -p /data2/dsh
+    sudo chown "$(id -u):$(id -g)" /data2/dsh
+    cd /data2/dsh
+    mkdir -p users/userName/state
+    mkdir -p users/userName/workspace
+    mkdir -p backups
+    mkdir -p gateway
+    chmod 700 users/userName
+    chmod 700 users/userName/state
+    chmod 700 users/userName/workspace
+    ```
+
+    其中 `userName` 是需要创建的用户名称。
+
+2. 检查 npm 仓库中实际发布的版本：
+
+    ```bash
+    docker pull node:24-bookworm
+    docker run --rm node:24-bookworm npm view @deepseek-ai/dsh version engines dist-tags --json
+    docker run --rm node:24-bookworm node --version
+    ```
+
+3. 创建构建配置：
+
+    ```bash
+    DSH_VERSION=$(docker run --rm node:24-bookworm npm view @deepseek-ai/dsh version)
+    echo "$DSH_VERSION"
+    cat > .env <<EOF
+    DSH_VERSION=${DSH_VERSION}
+    HOST_UID=$(id -u)
+    HOST_GID=$(id -g)
+    EOF
+    ```
+
+4. 创建 Dockerfile：
+
+    ```bash
+    cat > Dockerfile <<'EOF'
+    FROM node:24-bookworm
+
+    ARG DSH_VERSION
+    ARG HOST_UID=1000
+    ARG HOST_GID=1000
+
+    RUN apt-get update && apt-get install -y \
+        ca-certificates \
+        curl \
+        git \
+        python3 \
+        python3-pip \
+        python3-venv \
+        bubblewrap \
+        procps \
+        && rm -rf /var/lib/apt/lists/*
+
+    RUN npm install -g "@deepseek-ai/dsh@${DSH_VERSION}"
+
+    RUN groupmod -g "${HOST_GID}" node \
+        && usermod -u "${HOST_UID}" -g "${HOST_GID}" node \
+        && chown -R node:node /home/node
+
+    ENV DSH_HOME=/state
+    ENV HOME=/home/node
+
+    WORKDIR /workspace
+
+    USER node
+
+    CMD ["dsh", "--profile", "web", "--help"]
+    EOF
+    ```
+
+5. 创建启动脚本：
+
+    ```bash
+    cat > start.sh <<'EOF'
+    #!/bin/sh
+    set -eu
+
+    BIND_IP="$(hostname -i | awk '{print $1}')"
+
+    exec dsh --profile web \
+        --no-open \
+        --host "$BIND_IP" \
+        --port 3080 \
+        --public-url http://127.0.0.1:13080 \
+        --trusted-host 127.0.0.1:13080
+    EOF
+
+    chmod +x start.sh
+    ```
+
+6. 创建 Docker Compose 配置：
+
+    ```bash
+    cat > compose.yaml <<'EOF'
+    services:
+        dsh-userName:
+            build:
+                context: .
+                args:
+                    DSH_VERSION: ${DSH_VERSION}
+                    HOST_UID: ${HOST_UID}
+                    HOST_GID: ${HOST_GID}
+
+            image: local/dsh:${DSH_VERSION}
+            container_name: dsh-userName
+
+            init: true
+            restart: "no"
+
+            ports:
+                - "127.0.0.1:13080:3080"
+
+            environment:
+                DSH_HOME: /state
+                DSH_TELEMETRY_DISABLED: "1"
+                DSH_TELEMETRY_MODE: "DISABLED"
+
+            volumes:
+                - type: bind
+                  source: ./users/userName/state
+                  target: /state
+                  bind:
+                    create_host_path: false
+
+                - type: bind
+                  source: ./users/userName/workspace
+                  target: /workspace
+                  bind:
+                    create_host_path: false
+
+                - type: bind
+                  source: ./start.sh
+                  target: /start.sh
+                  read_only: true
+                  bind:
+                    create_host_path: false
+
+            working_dir: /workspace
+
+            command: ["/bin/sh", "/start.sh"]
+
+            security_opt:
+                - no-new-privileges:true
+
+            cap_drop:
+                - ALL
+
+            cpus: 8
+            mem_limit: 16g
+
+            logging:
+                driver: json-file
+                options:
+                    max-size: "50m"
+                    max-file: "3"
+    EOF
+
+    docker compose config --quiet
+    ```
+
+    其中 `userName` 记得要和第 1 步中创建的目录名相匹配。
+
+
+7. 不让 Docker 在构建镜像时把用户的文件和会话数据纳入构建上下文：
+
+    ```bash
+    cat > .dockerignore <<'EOF'
+    users/
+    users-*/
+    backups/
+    gateway/
+    .env
+    .git/
+    EOF
+    ```
+
+8. 构建镜像：
+
+    ```bash
+    docker compose build
+    ```
+
+9. 检查容器内权限，没问题的话启动：
+
+    ```bash
+    docker compose run --rm --no-deps --entrypoint sh dsh-userName -c '
+    set -e
+    id
+    ls -ldn /state /workspace
+    touch /state/.write-test
+    rm /state/.write-test
+    echo "State write OK"
+    touch /workspace/.write-test
+    rm /workspace/.write-test
+    echo "Workspace write OK"
+    '
+
+    docker compose up -d
+    ```
+
+10. 测试网络连通性：
+
+    ```bash
+    curl -v --connect-timeout 5 --max-time 15 http://masterIP:9001/v1/models
+    docker exec dsh-userName curl -sS --connect-timeout 5 --max-time 15 http://masterIP:9001/v1/models
+    ```
+
+    其中 `masterIP` 和 `userName` 需要替换为实际值。
