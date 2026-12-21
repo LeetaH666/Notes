@@ -1852,7 +1852,7 @@ services:
     After=dsh-model@%i.socket
 
     [Service]
-    Type=notify
+    Type=simple
     User=nobody
     ExecStart=/lib/systemd/systemd-socket-proxyd masterIP:9001
     NoNewPrivileges=true
@@ -1935,7 +1935,7 @@ services:
     BindsTo=dsh-netns@%i.service
 
     [Service]
-    Type=notify
+    Type=simple
     User=nobody
     NetworkNamespacePath=/run/netns/dsh-%i
     ExecStart=/lib/systemd/systemd-socket-proxyd 127.0.0.1:3080
